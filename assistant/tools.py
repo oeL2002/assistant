@@ -12,6 +12,7 @@ import asyncio
 import datetime as dt
 import imaplib
 import sqlite3
+import uuid
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -73,6 +74,10 @@ def init(conn: sqlite3.Connection, calendar: Calendar, cfg: Config | None = None
             save_exercise,
             gym_history,
             plan_workout,
+            log_sets,
+            list_sets,
+            update_set,
+            delete_sets,
             save_memory,
             forget_memory,
         ],
@@ -1089,6 +1094,151 @@ async def plan_workout(args: dict[str, Any]) -> dict:
     _db.set_plan(_conn, day.isoformat(), items)
     lines = [f"{it['exercise']}: {it['sets']}×{it['reps']} @ {it['weight_kg']:g} kg" for it in items]
     return _text(f"Workout for {day:%a %d %b} is on the gym page:\n" + "\n".join(lines))
+
+
+# Same bounds the gym page enforces (publish._add_set).
+_WEIGHT = {"type": "number", "minimum": -500, "maximum": 1000,
+           "description": "Added weight in kg; 0 = bodyweight, negative = assisted."}
+_REPS = {"type": "integer", "minimum": 1, "maximum": 1000}
+
+
+def _ok_set(weight: float | None, reps: int | None) -> bool:
+    return (weight is None or -500 <= weight <= 1000) and (reps is None or 1 <= reps <= 1000)
+
+
+def _day(s: str) -> str | None:
+    try:
+        return dt.date.fromisoformat(s).isoformat()
+    except ValueError:
+        return None
+
+
+def _sets_text(day: str) -> str:
+    rows = _conn.execute(
+        "SELECT s.id, s.weight_kg, s.reps, e.name FROM workout_sets s "
+        "JOIN exercises e ON e.id = s.exercise_id WHERE s.date = ? ORDER BY s.id",
+        (day,),
+    ).fetchall()
+    head = f"{dt.date.fromisoformat(day):%a %d %b}"
+    if not rows:
+        return f"{head}: no sets logged."
+    return head + ":\n" + "\n".join(
+        f"#{r['id']} {r['name']}: {r['weight_kg']:g} kg × {r['reps']}" for r in rows
+    )
+
+
+@tool(
+    "log_sets",
+    "Log sets Leo did, in the order he did them, e.g. when he reports a session in "
+    "chat instead of on the gym page. Same table the page writes; gym_history and the "
+    "page see them at once. Check list_sets for that day first so a set already "
+    "logged on the page is not stored twice.",
+    {
+        "type": "object",
+        "properties": {
+            "date": {"type": "string", "description": "YYYY-MM-DD of the session"},
+            "sets": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {"exercise": {"type": "string"}, "weight_kg": _WEIGHT, "reps": _REPS},
+                    "required": ["exercise", "weight_kg", "reps"],
+                },
+            },
+        },
+        "required": ["date", "sets"],
+    },
+)
+async def log_sets(args: dict[str, Any]) -> dict:
+    day = _day(args["date"])
+    if day is None:
+        return _text("Date must be YYYY-MM-DD.")
+    rows, unknown = [], []
+    for s in args["sets"]:
+        ex = _db.get_exercise(_conn, s["exercise"])
+        if ex is None:
+            unknown.append(s["exercise"])
+            continue
+        weight, reps = float(s["weight_kg"]), int(s["reps"])
+        if not _ok_set(weight, reps):
+            return _text(f"Out of range: {s['exercise']} {weight:g} kg × {reps}. Nothing logged.")
+        rows.append((ex["id"], weight, reps))
+    if unknown:
+        return _text(f"Unknown exercises: {', '.join(unknown)}. Add them with save_exercise first. Nothing logged.")
+    for ex_id, weight, reps in rows:
+        _db.add_set(_conn, f"agent-{uuid.uuid4()}", day, ex_id, weight, reps)
+    return _text(f"Logged {len(rows)} set(s).\n" + _sets_text(day))
+
+
+@tool(
+    "list_sets",
+    "The sets logged on one day, each with its #id (for update_set / delete_sets).",
+    {"type": "object", "properties": {"date": {"type": "string", "description": "YYYY-MM-DD"}},
+     "required": ["date"]},
+)
+async def list_sets(args: dict[str, Any]) -> dict:
+    day = _day(args["date"])
+    return _text("Date must be YYYY-MM-DD.") if day is None else _text(_sets_text(day))
+
+
+@tool(
+    "update_set",
+    "Correct one logged set by #id (from list_sets): weight, reps, exercise or date. "
+    "It keeps its place in the session order.",
+    {
+        "type": "object",
+        "properties": {
+            "id": {"type": "integer"},
+            "weight_kg": _WEIGHT,
+            "reps": _REPS,
+            "exercise": {"type": "string"},
+            "date": {"type": "string", "description": "YYYY-MM-DD"},
+        },
+        "required": ["id"],
+    },
+)
+async def update_set(args: dict[str, Any]) -> dict:
+    fields: dict[str, Any] = {}
+    if "weight_kg" in args:
+        fields["weight_kg"] = float(args["weight_kg"])
+    if "reps" in args:
+        fields["reps"] = int(args["reps"])
+    if not _ok_set(fields.get("weight_kg"), fields.get("reps")):
+        return _text("Weight or reps out of range. Nothing changed.")
+    if args.get("exercise"):
+        ex = _db.get_exercise(_conn, args["exercise"])
+        if ex is None:
+            return _text(f"Unknown exercise: {args['exercise']}. Nothing changed.")
+        fields["exercise_id"] = ex["id"]
+    if args.get("date"):
+        if (day := _day(args["date"])) is None:
+            return _text("Date must be YYYY-MM-DD.")
+        fields["date"] = day
+    sid = int(args["id"])
+    if not _db.update_set(_conn, sid, fields):
+        return _text(f"No set #{sid}.")
+    day = _conn.execute("SELECT date FROM workout_sets WHERE id = ?", (sid,)).fetchone()["date"]
+    return _text(f"Updated set #{sid}.\n" + _sets_text(day))
+
+
+@tool(
+    "delete_sets",
+    "Delete logged sets by #id (from list_sets), e.g. a duplicate or a set he didn't do.",
+    {
+        "type": "object",
+        "properties": {"ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1}},
+        "required": ["ids"],
+    },
+)
+async def delete_sets(args: dict[str, Any]) -> dict:
+    ids = [int(i) for i in args["ids"]]
+    gone = [i for i in ids if _db.delete_set(_conn, i)]
+    missing = [i for i in ids if i not in gone]
+    out = f"Deleted {len(gone)} set(s)." if gone else "Deleted nothing."
+    if missing:
+        out += " No such set: " + ", ".join(f"#{i}" for i in missing) + "."
+    return _text(out)
 
 
 # --- durable memory ----------------------------------------------------------

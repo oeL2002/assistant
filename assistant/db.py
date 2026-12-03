@@ -123,8 +123,8 @@ CREATE TABLE IF NOT EXISTS exercises (
     active       INTEGER NOT NULL DEFAULT 1
 );
 
--- One row per set, logged from the gym page. client_id is made by the page so
--- a set retried after lost signal is stored once.
+-- One row per set, logged from the gym page or by the assistant. client_id is
+-- made by the writer so a set retried after lost signal is stored once.
 CREATE TABLE IF NOT EXISTS workout_sets (
     id          INTEGER PRIMARY KEY,
     client_id   TEXT UNIQUE,
@@ -569,6 +569,20 @@ def add_set(
 
 def delete_set(conn: sqlite3.Connection, set_id: int) -> bool:
     cur = conn.execute("DELETE FROM workout_sets WHERE id = ?", (set_id,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+_SET_FIELDS = {"date", "exercise_id", "weight_kg", "reps"}
+
+
+def update_set(conn: sqlite3.Connection, set_id: int, fields: dict) -> bool:
+    """Change a logged set in place, so it keeps its place in the session order."""
+    fields = {k: v for k, v in fields.items() if k in _SET_FIELDS and v is not None}
+    if not fields:
+        return conn.execute("SELECT 1 FROM workout_sets WHERE id = ?", (set_id,)).fetchone() is not None
+    assignments = ", ".join(f"{k} = ?" for k in fields)
+    cur = conn.execute(f"UPDATE workout_sets SET {assignments} WHERE id = ?", (*fields.values(), set_id))
     conn.commit()
     return cur.rowcount > 0
 

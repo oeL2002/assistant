@@ -174,3 +174,39 @@ def test_gym_block_far_away_does_not_trigger(tmp_path, monkeypatch):
 
     asyncio.run(daemon._prepare_gym(FakeTG(), conn, Cfg()))
 
+
+
+def test_set_log_tools(tmp_path):
+    conn = connect(tmp_path / "a.db")
+    tools.init(conn, calendar=None, cfg=None)
+
+    def run(tool, **a):
+        return asyncio.run(getattr(tools, tool).handler(a))["content"][0]["text"]
+
+    save_exercise(conn, "Pull Up", {"rep_low": 5, "rep_high": 8, "increment_kg": 2.5})
+    add_set(conn, "page-1", "2026-11-20", 1, 35, 8)  # one set from the page
+
+    # an unknown exercise refuses the whole batch
+    assert "Unknown exercises: Squat" in run(
+        "log_sets", date="2026-11-20",
+        sets=[{"exercise": "pull up", "weight_kg": 35, "reps": 8},
+              {"exercise": "Squat", "weight_kg": 60, "reps": 5}])
+    assert "Out of range" in run(
+        "log_sets", date="2026-11-20", sets=[{"exercise": "Pull Up", "weight_kg": 35, "reps": 0}])
+    assert len(conn.execute("SELECT * FROM workout_sets").fetchall()) == 1
+
+    out = run("log_sets", date="2026-11-20",
+              sets=[{"exercise": "pull up", "weight_kg": 35, "reps": 7},
+                    {"exercise": "Pull Up", "weight_kg": 35, "reps": 6}])
+    assert "Logged 2 set(s)" in out and "#3 Pull Up: 35 kg × 6" in out
+    assert "Fri 20 Nov: 35×8, 35×7, 35×6" in run("gym_history")
+
+    # fix a typo in place: order is kept
+    assert "Updated set #2" in run("update_set", id=2, reps=8)
+    assert "Fri 20 Nov: 35×8, 35×8, 35×6" in run("gym_history")
+    assert "No set #99" in run("update_set", id=99, reps=8)
+    assert "Unknown exercise" in run("update_set", id=2, exercise="Squat")
+
+    assert run("delete_sets", ids=[3, 99]) == "Deleted 1 set(s). No such set: #99."
+    assert "#3" not in run("list_sets", date="2026-11-20")
+    assert "no sets logged" in run("list_sets", date="2026-11-21")
