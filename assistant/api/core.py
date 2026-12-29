@@ -49,6 +49,7 @@ class Settings:
     db_path: Path
     files_dir: Path
     work_ics: Path | None  # the work calendar, fetched by a separate job
+    mail_dir: Path | None  # the newest mail, fetched by mailer.py
     clients: tuple[Client, ...]
 
 
@@ -70,6 +71,8 @@ SCOPES = {
     "calendar:read": "Read the plan calendar",
     "calendar:write": "Change the plan calendar",
     "work_calendar:read": "Read the work calendar and the invites sent to it",
+    "invites:write": "Send, change and cancel invites to the work calendar: emails to Leo",
+    "mail:read": "Read the assistant's own mailbox",
     "tasks:read": "Read tasks",
     "tasks:write": "Add and change tasks",
     "memories:read": "Read what is remembered about Leo",

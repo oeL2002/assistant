@@ -8,7 +8,9 @@ change_log by triggers, in the same transaction as the change itself.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 
 SCHEMA = """
@@ -183,6 +185,17 @@ CREATE TRIGGER IF NOT EXISTS change_log_no_delete BEFORE DELETE ON change_log
 WHEN OLD.ts > datetime('now', '-365 days')
 BEGIN SELECT RAISE(ABORT, 'change_log is append-only'); END;
 
+-- Invite mails to send, written in the same transaction as the sent_invites row
+-- they are about, sent by mailer.py. message is JSON, see invites._queue.
+CREATE TABLE IF NOT EXISTS outbox (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    created   TEXT NOT NULL DEFAULT (datetime('now')),
+    invite_id INTEGER NOT NULL,
+    message   TEXT NOT NULL,
+    status    TEXT NOT NULL DEFAULT 'queued',  -- queued | sent | failed
+    finished  TEXT
+);
+
 -- Answers already given to API writes, so a retry gets the same answer instead
 -- of a second change. Kept for a week.
 CREATE TABLE IF NOT EXISTS idempotency (
@@ -240,7 +253,7 @@ class Connection(sqlite3.Connection):
         if not self._held:
             super().commit()
 
-    def begin(self, change_id: str) -> None:
+    def begin(self, change_id: str | None) -> None:
         self.execute("BEGIN IMMEDIATE")
         self._held = True
         self.execute("UPDATE audit_ctx SET change_id = ?", (change_id,))
@@ -251,6 +264,22 @@ class Connection(sqlite3.Connection):
             self.commit()
         else:
             self.rollback()
+
+
+@contextlib.contextmanager
+def atomic(conn: Connection) -> Iterator[None]:
+    """Several of the functions below as one transaction. Inside an API request,
+    which is one already, it changes nothing."""
+    if conn._held:
+        yield
+        return
+    conn.begin(None)
+    ok = False
+    try:
+        yield
+        ok = True
+    finally:
+        conn.finish(ok)
 
 
 def row_json(conn: sqlite3.Connection, table: str, prefix: str = "") -> str:
@@ -587,6 +616,30 @@ def cancel_sent_invite(conn: sqlite3.Connection, invite_id: int) -> bool:
     )
     conn.commit()
     return cur.rowcount > 0
+
+
+def add_outbox(conn: sqlite3.Connection, invite_id: int, message: str) -> None:
+    conn.execute("INSERT INTO outbox (invite_id, message) VALUES (?, ?)", (invite_id, message))
+    conn.commit()
+
+
+def queued_outbox(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM outbox WHERE status = 'queued' ORDER BY id").fetchall()
+
+
+def finish_outbox(conn: sqlite3.Connection, oid: int, status: str) -> None:
+    conn.execute(
+        "UPDATE outbox SET status = ?, finished = datetime('now') WHERE id = ?", (status, oid)
+    )
+    conn.commit()
+
+
+def invite_delivery(conn: sqlite3.Connection, invite_id: int) -> str:
+    """How the newest mail about an invite is doing. Older ones left no trace."""
+    row = conn.execute(
+        "SELECT status FROM outbox WHERE invite_id = ? ORDER BY id DESC LIMIT 1", (invite_id,)
+    ).fetchone()
+    return row["status"] if row else "sent"
 
 
 def leo_wrote_since(conn: sqlite3.Connection, since: str) -> bool:

@@ -19,6 +19,8 @@ def undo(conn: sqlite3.Connection, actor: str, change_id: str) -> int:
     ).fetchall()
     if not rows:
         raise NotFound("No such change.")
+    if any(r["tbl"] == "sent_invites" for r in rows):
+        raise Conflict("That sent an email, which can't be undone. Change or cancel the invite.")
     for r in rows:
         table = r["tbl"]
         assert table in db.AUDITED

@@ -18,14 +18,15 @@ from .core import Settings, load_clients
 
 def main() -> None:
     if sys.argv[1:] == ["openapi"]:
-        app = create_app(Settings(Path(), Path(), None, ()))
+        app = create_app(Settings(Path(), Path(), None, None, ()))
         print(json.dumps(app.openapi(), indent=2, ensure_ascii=False))
         return
-    ics = os.environ.get("PERSONAL_API_WORK_ICS")
+    ics, mail = os.environ.get("PERSONAL_API_WORK_ICS"), os.environ.get("PERSONAL_MAIL_DIR")
     settings = Settings(
         db_path=Path(os.environ["ASSISTANT_DB"]),
         files_dir=Path(os.environ["ASSISTANT_FILES"]),
         work_ics=Path(ics) if ics else None,
+        mail_dir=Path(mail) if mail else None,
         clients=load_clients(Path(os.environ["PERSONAL_API_CLIENTS"])),
     )
     db.connect(settings.db_path, "api").close()  # create or migrate once

@@ -19,6 +19,7 @@ dependencies = [
 [project.scripts]
 assistant = "assistant.__main__:main"
 personal-api = "assistant.api.__main__:main"
+personal-mail = "assistant.mailer:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["assistant"]

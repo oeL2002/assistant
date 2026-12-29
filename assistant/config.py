@@ -49,10 +49,22 @@ class Config:
         return bool(self.invite_from and self.smtp_password)
 
     @classmethod
+    def for_mail(cls) -> Config:
+        """For the mailer, which has the mail settings and no bot."""
+        cfg = cls._from_env("")
+        if not cfg.mail_ready:
+            raise SystemExit("SMTP_FROM, INVITE_TO and SMTP_PASSWORD are required")
+        return cfg
+
+    @classmethod
     def from_env(cls) -> Config:
         token = _read("TELEGRAM_BOT_TOKEN")
         if not token:
             raise SystemExit("TELEGRAM_BOT_TOKEN (or TELEGRAM_BOT_TOKEN_FILE) is required")
+        return cls._from_env(token)
+
+    @classmethod
+    def _from_env(cls, token: str) -> Config:
         chat = os.environ.get("TELEGRAM_ALLOWED_CHAT_ID")
         return cls(
             telegram_token=token,

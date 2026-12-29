@@ -107,7 +107,9 @@ def normalize_rrule(rrule: str) -> str:
 
 
 def _send_sync(cfg: Config, msg: EmailMessage) -> None:
-    with smtplib.SMTP_SSL(cfg.smtp_host, cfg.smtp_port, context=ssl.create_default_context()) as s:
+    with smtplib.SMTP_SSL(
+        cfg.smtp_host, cfg.smtp_port, timeout=30, context=ssl.create_default_context()
+    ) as s:
         s.login(cfg.invite_from, cfg.smtp_password)
         s.send_message(msg)
 
@@ -186,27 +188,65 @@ def _html_text(html: str) -> str:
     return re.sub(r"\n\s*\n+", "\n\n", "".join(p.parts)).strip()
 
 
+# Anyone can send mail, and the email package raises many kinds of error on a
+# malformed one. One bad message must not hide the others, so each accessor below
+# falls back instead.
+
+
+def header(msg: EmailMessage, name: str) -> str:
+    try:
+        return str(msg[name] or "")
+    except Exception:
+        return "(unreadable)"
+
+
 def _body_text(msg: EmailMessage) -> str:
-    body = msg.get_body(preferencelist=("plain", "html"))
-    if body is None:
-        return ""
-    text = body.get_content()
-    return _html_text(text) if body.get_content_type() == "text/html" else text.strip()
+    try:
+        body = msg.get_body(preferencelist=("plain", "html"))
+        if body is None:
+            return ""
+        try:
+            text = body.get_content()
+        except LookupError:  # a charset that doesn't exist
+            text = (body.get_payload(decode=True) or b"").decode("utf-8", "replace")
+        return _html_text(text) if body.get_content_type() == "text/html" else text.strip()
+    except Exception:
+        return "(unreadable body)"
+
+
+def _inner(part: EmailMessage) -> EmailMessage | None:
+    """The message inside an attached message, if there is one."""
+    payload = part.get_payload()
+    inner = payload[0] if isinstance(payload, list) and payload else None
+    return inner if isinstance(inner, EmailMessage) else None
+
+
+def data(part: EmailMessage) -> bytes:
+    try:
+        return part.get_payload(decode=True) or b""
+    except Exception:
+        return b""
 
 
 def _attachments(msg: EmailMessage) -> list[EmailMessage]:
     """Attachments, plus attached messages (forward-as-attachment) even when
     they are marked inline. The chosen body part is never one of them."""
-    body = msg.get_body(preferencelist=("plain", "html"))
-    out = list(msg.iter_attachments())
+    try:
+        body = msg.get_body(preferencelist=("plain", "html"))
+        out = list(msg.iter_attachments())
+    except Exception:
+        body, out = None, []
     for part in msg.walk():
         if part.get_content_type() == "message/rfc822" and part not in out:
             out.append(part)
     return [p for p in out if p is not body]
 
 
-def _name(part: EmailMessage) -> str:
-    return part.get_filename() or part.get_content_type()
+def name(part: EmailMessage) -> str:
+    try:
+        return part.get_filename() or part.get_content_type()
+    except Exception:
+        return "file"
 
 
 def parse_message(raw: bytes, snippet_len: int = 800) -> dict:
@@ -214,34 +254,50 @@ def parse_message(raw: bytes, snippet_len: int = 800) -> dict:
     Headers decoded; the snippet is the body as text, truncated."""
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     return {
-        "from": str(msg["From"] or ""),
-        "subject": str(msg["Subject"] or ""),
-        "date": str(msg["Date"] or ""),
+        "from": header(msg, "From"),
+        "subject": header(msg, "Subject"),
+        "date": header(msg, "Date"),
         "snippet": _body_text(msg)[:snippet_len],
-        "attachments": [_name(p) for p in _attachments(msg)],
+        "attachments": [name(p) for p in _attachments(msg)],
     }
+
+
+def files(msg: EmailMessage, depth: int = 0) -> list[EmailMessage]:
+    """Every file attached, also inside attached messages, in a fixed order."""
+    out = []
+    for part in _attachments(msg) if depth < 3 else []:
+        if part.get_content_type() == "message/rfc822":
+            if (inner := _inner(part)) is not None:
+                out += files(inner, depth + 1)
+        else:
+            out.append(part)
+    return out
+
+
+def parse(raw: bytes) -> EmailMessage:
+    return BytesParser(policy=policy.default).parsebytes(raw)
 
 
 def _render(msg: EmailMessage, save_to: Path | None, depth: int = 0) -> str:
     """Headers + body as text. Attachments are saved under `save_to` for the
     agent to open with its own Read tool (Claude reads PDFs and images natively,
     layout included); attached messages are rendered inline, recursively."""
-    head = f"From: {msg['From']}\nTo: {msg['To']}\nDate: {msg['Date']}\nSubject: {msg['Subject']}"
+    head = "\n".join(f"{h}: {header(msg, h)}" for h in ("From", "To", "Date", "Subject"))
     parts = [head, _body_text(msg)]
     for part in _attachments(msg) if depth < 3 else []:  # stop a crafted nesting loop
         if part.get_content_type() == "message/rfc822":
-            inner = part.get_payload()[0] if part.is_multipart() else part.get_content()
-            parts.append(f"[attached message]\n{_render(inner, save_to, depth + 1)}")
+            if (inner := _inner(part)) is not None:
+                parts.append(f"[attached message]\n{_render(inner, save_to, depth + 1)}")
             continue
-        data = part.get_payload(decode=True) or b""
+        content = data(part)
         if save_to is None:
-            parts.append(f"[attachment {_name(part)}, {len(data)} bytes]")
+            parts.append(f"[attachment {name(part)}, {len(content)} bytes]")
             continue
-        dest = save_to / _files.safe_name(_name(part))
+        dest = save_to / _files.safe_name(name(part))
         if not dest.exists():  # reading the same mail twice doesn't duplicate files
             save_to.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-        parts.append(f"[attachment saved: {dest.resolve()} ({part.get_content_type()}, {len(data)} bytes)]")
+            dest.write_bytes(content)
+        parts.append(f"[attachment saved: {dest.resolve()} ({part.get_content_type()}, {len(content)} bytes)]")
     return "\n\n".join(p for p in parts if p)
 
 
@@ -254,8 +310,8 @@ def read_full(raw: bytes, save_to: Path | None = None, max_chars: int = 40000) -
     return text
 
 
-def _open(cfg: Config) -> imaplib.IMAP4_SSL:
-    m = imaplib.IMAP4_SSL(cfg.imap_host)
+def open_inbox(cfg: Config) -> imaplib.IMAP4_SSL:
+    m = imaplib.IMAP4_SSL(cfg.imap_host, timeout=30)
     m.login(cfg.invite_from, cfg.smtp_password)
     m.select("INBOX", readonly=True)
     return m
@@ -265,7 +321,7 @@ def fetch_recent(cfg: Config, limit: int = 10) -> list[dict]:
     """The newest `limit` messages in INBOX, newest first, each with its IMAP UID
     (stable across sessions, unlike a sequence number). readonly + BODY.PEEK so
     reading never marks anything seen."""
-    with _open(cfg) as m:
+    with open_inbox(cfg) as m:
         _, data = m.uid("SEARCH", None, "ALL")
         uids = data[0].split()
         out = []
@@ -279,7 +335,7 @@ def fetch_one(cfg: Config, uid: str) -> bytes | None:
     """Raw bytes of the message with this UID, or None if there is none."""
     if not uid.isdigit():
         return None
-    with _open(cfg) as m:
+    with open_inbox(cfg) as m:
         _, msgdata = m.uid("FETCH", uid, "(BODY.PEEK[])")
         if not msgdata or not isinstance(msgdata[0], tuple):
             return None

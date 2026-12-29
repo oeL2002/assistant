@@ -21,10 +21,11 @@ from . import activity as _activity
 from . import db as _db
 from . import files as _files
 from . import gym as _gym
+from . import invites as _invites
 from . import mail as _mail
 from . import plan as _plan
 from . import publish as _publish
-from .calendar import TZ, Calendar, expand, parse_local
+from .calendar import TZ, Calendar, parse_local
 from .config import Config
 from .errors import DomainError
 
@@ -427,34 +428,17 @@ async def unschedule(args: dict[str, Any]) -> dict:
 async def send_work_invite(args: dict[str, Any]) -> dict:
     if _cfg is None or not _cfg.mail_ready:
         return _text("Work invites aren't set up yet (no mail config).")
+    recurrence, show_as = args.get("recurrence"), args.get("show_as", "busy")
     try:
-        start = parse_local(args["start"])
-        end = parse_local(args["end"])
-    except ValueError:
-        return _text("Couldn't read those times — use ISO like 2026-11-03T09:00.")
-    if end <= start:
-        return _text("End must be after start.")
-    recurrence = args.get("recurrence")
-    if recurrence:
-        try:
-            _mail.normalize_rrule(recurrence)
-        except ValueError:
-            return _text("Couldn't read that recurrence — use an RRULE like FREQ=WEEKLY;BYDAY=FR;COUNT=12.")
-    show_as = args.get("show_as", "busy")
-    try:
-        uid = await _mail.send_invite(
-            _cfg, args["summary"], start, end, args.get("notes"), show_as, rrule=recurrence
-        )
-    except OSError as exc:
-        return _text(f"Couldn't send the invite ({type(exc).__name__}). Try again.")
-    iid = _db.add_sent_invite(
-        _conn, uid, args["summary"], start.isoformat(), end.isoformat(), show_as, recurrence
-    )
+        start, end = _plan.span(args["start"], args["end"])
+        iid = _invites.send(_conn, args["summary"], start, end, args.get("notes"), show_as, recurrence)
+    except DomainError as exc:
+        return _text(str(exc))
     rep = " (recurring)" if recurrence else ""
     return _text(
-        f"Sent work invite #{iid} ({show_as}){rep}: {args['summary']} "
-        f"{start:%a %d %b %H:%M}–{end:%H:%M}. Accept it in Outlook; "
-        f"use #{iid} to update or cancel it later."
+        f"Sending work invite #{iid} ({show_as}){rep}: {args['summary']} "
+        f"{start:%a %d %b %H:%M}–{end:%H:%M}. It arrives within a minute; accept it in Outlook. "
+        f"Use #{iid} to update or cancel it later."
     )
 
 
@@ -518,38 +502,28 @@ async def list_work_invites(args: dict[str, Any]) -> dict:
 async def update_work_invite(args: dict[str, Any]) -> dict:
     if _cfg is None or not _cfg.mail_ready:
         return _text("Work invites aren't set up.")
-    row = _db.get_sent_invite(_conn, int(args["id"]))
-    if row is None or row["status"] != "sent":
-        return _text(f"No active invite #{args['id']}.")
-    if args.get("occurrence"):
-        return await _invite_occurrence(row, args, cancel=False)
-    summary = args.get("summary", row["summary"])
-    show_as = args.get("show_as", row["show_as"])
-    recurrence = args.get("recurrence", row["rrule"])
-    if recurrence:
-        try:
-            _mail.normalize_rrule(recurrence)
-        except ValueError:
-            return _text("Couldn't read that recurrence — use an RRULE like FREQ=WEEKLY;BYDAY=FR;COUNT=12.")
+    iid = int(args["id"])
     try:
-        start = parse_local(args["start"]) if "start" in args else parse_local(row["start_at"])
-        end = parse_local(args["end"]) if "end" in args else parse_local(row["end_at"])
-    except ValueError:
-        return _text("Couldn't read those times — use ISO like 2026-11-03T09:00.")
-    if end <= start:
-        return _text("End must be after start.")
-    seq = _db.bump_sent_invite(
-        _conn, int(args["id"]), summary, start.isoformat(), end.isoformat(), show_as, recurrence
-    )
-    try:
-        await _mail.send_invite(
-            _cfg, summary, start, end, args.get("notes"), show_as,
-            uid=row["uid"], sequence=seq, rrule=recurrence,
-        )
-    except OSError as exc:
-        return _text(f"Couldn't send the update ({type(exc).__name__}).")
+        start = _plan.parse_time(args["start"]) if args.get("start") else None
+        end = _plan.parse_time(args["end"]) if args.get("end") else None
+        if args.get("occurrence"):
+            occ = _invites.update_occurrence(
+                _conn, iid, args["occurrence"], start, end,
+                args.get("summary"), args.get("show_as"), args.get("notes"),
+            )
+            return _text(
+                f"Moved invite #{iid} on {occ.occurrence:%a %d %b} to {occ.start:%a %d %b %H:%M}–"
+                f"{occ.end:%H:%M}; the series stays."
+            )
+        changes = {k: args[k] for k in ("summary", "show_as", "notes") if k in args}
+        if "recurrence" in args:
+            changes["rrule"] = args["recurrence"]
+        row = _invites.update(_conn, iid, start, end, **changes)
+    except DomainError as exc:
+        return _text(str(exc))
+    start, end = parse_local(row["start_at"]), parse_local(row["end_at"])
     return _text(
-        f"Updated invite #{args['id']} ({show_as}): {summary} {start:%a %d %b %H:%M}–{end:%H:%M}."
+        f"Updated invite #{iid} ({row['show_as']}): {row['summary']} {start:%a %d %b %H:%M}–{end:%H:%M}."
     )
 
 
@@ -570,74 +544,15 @@ async def update_work_invite(args: dict[str, Any]) -> dict:
 async def cancel_work_invite(args: dict[str, Any]) -> dict:
     if _cfg is None or not _cfg.mail_ready:
         return _text("Work invites aren't set up.")
-    row = _db.get_sent_invite(_conn, int(args["id"]))
-    if row is None or row["status"] != "sent":
-        return _text(f"No active invite #{args['id']}.")
-    if args.get("occurrence"):
-        return await _invite_occurrence(row, args, cancel=True)
+    iid = int(args["id"])
     try:
-        await _mail.send_invite(
-            _cfg,
-            row["summary"],
-            parse_local(row["start_at"]),
-            parse_local(row["end_at"]),
-            uid=row["uid"],
-            sequence=row["sequence"] + 1,
-            method="CANCEL",
-            rrule=row["rrule"],  # match the series so Outlook cancels the whole thing
-        )
-    except OSError as exc:
-        return _text(f"Couldn't send the cancellation ({type(exc).__name__}).")
-    _db.cancel_sent_invite(_conn, int(args["id"]))
-    return _text(f"Cancelled invite #{args['id']}: {row['summary']}. Outlook will drop it.")
-
-
-async def _invite_occurrence(row: sqlite3.Row, args: dict[str, Any], cancel: bool) -> dict:
-    """Move/rename or cancel one occurrence of a recurring work invite: same UID,
-    RECURRENCE-ID = the occurrence's original start, higher SEQUENCE."""
-    if not row["rrule"]:
-        return _text(f"Invite #{row['id']} isn't recurring; drop `occurrence`.")
-    series = _mail.build_invite(
-        row["summary"], parse_local(row["start_at"]), parse_local(row["end_at"]),
-        "a@invalid", "b@invalid", row["uid"], rrule=row["rrule"],
-    )
-    d = dt.date.fromisoformat(args["occurrence"].strip()[:10])
-    day = dt.datetime(d.year, d.month, d.day, tzinfo=TZ)
-    hits = expand(series, day, day + dt.timedelta(days=1))
-    occ = next((e for e in hits if e.start.date() == d), None)
-    if occ is None:
-        return _text(f"Invite #{row['id']} has no occurrence on {d}.")
-    try:
-        start = parse_local(args["start"]) if args.get("start") else occ.start
-        end = parse_local(args["end"]) if args.get("end") else start + (occ.end - occ.start)
-    except ValueError:
-        return _text("Couldn't read those times — use ISO like 2026-11-03T09:00.")
-    if end <= start:
-        return _text("End must be after start.")
-    summary = args.get("summary", row["summary"])
-    show_as = args.get("show_as", row["show_as"])
-    seq = _db.bump_sent_invite(
-        _conn, row["id"], row["summary"], row["start_at"], row["end_at"], row["show_as"], row["rrule"]
-    )
-    try:
-        await _mail.send_invite(
-            _cfg, summary, start if not cancel else occ.start, end if not cancel else occ.end,
-            args.get("notes"), show_as, uid=row["uid"], sequence=seq,
-            method="CANCEL" if cancel else "REQUEST", recurrence_id=occ.start,
-        )
-    except OSError as exc:
-        return _text(f"Couldn't send it ({type(exc).__name__}).")
-    _db.set_override(
-        _conn, "invite", row["id"], occ.start.isoformat(),
-        None if cancel else start.isoformat(), None if cancel else end.isoformat(),
-        None if cancel else summary, cancelled=cancel,
-    )
-    if cancel:
-        return _text(f"Cancelled invite #{row['id']} on {d:%a %d %b} only; the series stays.")
-    return _text(
-        f"Moved invite #{row['id']} on {d:%a %d %b} to {start:%a %d %b %H:%M}–{end:%H:%M}"
-        f" ({show_as}); the series stays."
-    )
+        if args.get("occurrence"):
+            occ = _invites.cancel_occurrence(_conn, iid, args["occurrence"])
+            return _text(f"Cancelled invite #{iid} on {occ.start:%a %d %b} only; the series stays.")
+        row = _invites.cancel(_conn, iid)
+    except DomainError as exc:
+        return _text(str(exc))
+    return _text(f"Cancelled invite #{iid}: {row['summary']}. Outlook will drop it.")
 
 
 # --- receiving mail (read the assistant's own mailbox) -----------------------

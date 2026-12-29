@@ -35,10 +35,12 @@ class Api:
         self.files = tmp_path / "drive"
         self.files.mkdir()
         self.ics = tmp_path / "work.ics"
+        self.mail = tmp_path / "mail"
+        self.mail.mkdir()
         self.conn = db.connect(self.db_path)  # the daemon's connection, open all along
         reads = frozenset(s for s in SCOPES if s.endswith(":read"))
         self.http = TestClient(
-            create_app(Settings(self.db_path, self.files, self.ics, (
+            create_app(Settings(self.db_path, self.files, self.ics, self.mail, (
                 Client("full", (_sha("older"), _sha(FULL)), frozenset(SCOPES)),
                 Client("reader", (_sha(READER),), reads),
                 Client("nobody", (_sha(NOBODY),), frozenset()),
@@ -70,7 +72,7 @@ ROUTES = [(m, r.path, r.endpoint.scopes) for r in router.routes for m in r.metho
 
 def _concrete(path):
     path = path.removeprefix("/v1").replace("{date}", "2026-11-24").replace("{change_id}", "x")
-    return re.sub(r"\{id\}", "1", path)
+    return re.sub(r"\{(id|index)\}", "1", path)
 
 
 @pytest.mark.parametrize("method,path,scopes", ROUTES)
@@ -200,7 +202,8 @@ WRITES = [
 
 def test_undo_list_covers_every_write_route():
     done = {(m, re.sub(r"/\d+(?=/|$)", "/{id}", re.sub(r"2026-\d\d-\d\d", "{date}", p))) for m, p, _ in WRITES}
-    want = {(m, p.removeprefix("/v1")) for m, p, _ in ROUTES if m != "GET" and "undo" not in p}
+    want = {(m, p.removeprefix("/v1")) for m, p, _ in ROUTES
+            if m != "GET" and "undo" not in p and "invites" not in p}  # emails: see test_invites.py
     assert done == want
 
 
@@ -240,7 +243,7 @@ def test_undo_needs_the_scope_the_change_needed(api):
     cid = api("POST", "/tasks", {"title": "mine"}).headers["Change-Id"]
     s = api.http.app.state.settings
     api.http.app.state.settings = Settings(
-        s.db_path, s.files_dir, s.work_ics, (Client("full", (_sha(FULL),), frozenset(["memories:read"])),))
+        s.db_path, s.files_dir, s.work_ics, s.mail_dir, (Client("full", (_sha(FULL),), frozenset(["memories:read"])),))
     api("POST", f"/changes/{cid}/undo", status=403)
     assert api("GET", "/changes").json()["items"][0]["rows"] == []
 
@@ -266,7 +269,7 @@ def test_change_log_is_append_only(api):
 
 
 def test_every_audited_table_the_api_writes_has_an_area():
-    assert set(_AREA) == set(db.AUDITED) - {"sent_invites"}  # no API write touches invites
+    assert set(_AREA) == set(db.AUDITED)
 
 
 # --- calendar ----------------------------------------------------------------
@@ -452,7 +455,7 @@ def test_api_needs_no_ai_provider():
     code = (
         "import sys, assistant.api.__main__\n"
         "bad = [m for m in sys.modules if m.split('.')[0] in ('claude_agent_sdk', 'anthropic', 'openai')"
-        " or m in ('assistant.brain', 'assistant.tools', 'assistant.telegram', 'assistant.mail')]\n"
+        " or m in ('assistant.brain', 'assistant.tools', 'assistant.telegram', 'assistant.mailer')]\n"
         "assert not bad, bad"
     )
     subprocess.run([sys.executable, "-c", code], check=True)

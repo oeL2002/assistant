@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime as dt
+import json
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from assistant.db import (
     connect,
     get_meta,
     pending_reminders,
+    queued_outbox,
     set_meta,
 )
 
@@ -78,15 +80,7 @@ def test_outage_is_reported_after_a_long_gap(tmp_path):
     assert get_meta(conn, daemon._HEARTBEAT_KEY) == then.isoformat()  # the loop updates it
 
 
-def test_cancel_one_occurrence_of_a_recurring_invite(tmp_path, monkeypatch):
-    sent = []
-
-    async def fake_send(cfg, summary, start, end, notes=None, show_as="busy", **kw):
-        sent.append((summary, start, kw))
-        return kw.get("uid")
-
-    monkeypatch.setattr(tools._mail, "send_invite", fake_send)
-
+def test_cancel_one_occurrence_of_a_recurring_invite(tmp_path):
     class Cfg:
         mail_ready = True
         files_dir = Path("/nonexistent")
@@ -97,9 +91,10 @@ def test_cancel_one_occurrence_of_a_recurring_invite(tmp_path, monkeypatch):
                     "busy", "FREQ=WEEKLY;BYDAY=MO,WE")
     out = asyncio.run(tools.cancel_work_invite.handler({"id": 1, "occurrence": "2026-11-25"}))
     assert "on Wed 25 Nov only" in out["content"][0]["text"]
-    (_, _, kw), = sent
-    assert kw["method"] == "CANCEL" and kw["uid"] == "u@x" and kw["sequence"] == 1
-    assert kw["recurrence_id"].isoformat() == "2026-11-25T08:00:00+01:00"
+    (row,) = queued_outbox(conn)
+    m = json.loads(row["message"])
+    assert m["method"] == "CANCEL" and m["uid"] == "u@x" and m["sequence"] == 1
+    assert m["recurrence_id"] == "2026-11-25T08:00:00+01:00"
     listing = asyncio.run(tools.list_work_invites.handler({}))["content"][0]["text"]
     assert "Wed 25 Nov: cancelled" in listing
 
