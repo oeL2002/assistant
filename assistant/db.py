@@ -1,5 +1,9 @@
 """SQLite state. One file, stdlib only, no ORM. Add columns as needed (see
-_ADDED_COLUMNS) — this is personal, single-writer, and small forever.
+_ADDED_COLUMNS) — this is personal and small forever.
+
+Several processes write it (the daemon, the timer jobs, the HTTP API), each
+under its own `actor` name. Every change to an AUDITED table is recorded in
+change_log by triggers, in the same transaction as the change itself.
 """
 
 from __future__ import annotations
@@ -156,7 +160,47 @@ CREATE TABLE IF NOT EXISTS activity_log (
     end_at   TEXT NOT NULL,
     note     TEXT
 );
+
+-- Every change to an AUDITED table: the whole row before and after, as JSON.
+-- Written by the triggers in _audit, never edited, dropped after a year.
+-- change_id groups what one API request did; NULL for the assistant's own turns.
+CREATE TABLE IF NOT EXISTS change_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        TEXT NOT NULL DEFAULT (datetime('now')),
+    actor     TEXT NOT NULL,
+    change_id TEXT,
+    tbl       TEXT NOT NULL,
+    row_id    INTEGER NOT NULL,
+    action    TEXT NOT NULL,                -- insert | update | delete
+    before    TEXT,
+    after     TEXT
+);
+CREATE INDEX IF NOT EXISTS change_log_change ON change_log (change_id);
+CREATE INDEX IF NOT EXISTS change_log_ts ON change_log (ts);
+CREATE TRIGGER IF NOT EXISTS change_log_no_update BEFORE UPDATE ON change_log
+BEGIN SELECT RAISE(ABORT, 'change_log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS change_log_no_delete BEFORE DELETE ON change_log
+WHEN OLD.ts > datetime('now', '-365 days')
+BEGIN SELECT RAISE(ABORT, 'change_log is append-only'); END;
+
+-- Answers already given to API writes, so a retry gets the same answer instead
+-- of a second change. Kept for a week.
+CREATE TABLE IF NOT EXISTS idempotency (
+    client    TEXT NOT NULL,
+    key       TEXT NOT NULL,
+    ts        TEXT NOT NULL DEFAULT (datetime('now')),
+    request   TEXT NOT NULL,                -- hash of method, path and body
+    status    INTEGER NOT NULL,
+    body      BLOB NOT NULL,
+    change_id TEXT NOT NULL,
+    PRIMARY KEY (client, key)
+);
 """
+
+AUDITED = (
+    "tasks", "plan_events", "overrides", "memories", "reminders", "topic_triggers",
+    "exercises", "workout_sets", "workout_plan", "activity_log", "sent_invites",
+)
 
 
 # Columns added to a table after its first release. `CREATE TABLE IF NOT EXISTS`
@@ -171,6 +215,10 @@ _ADDED_COLUMNS = [
     # Fire only if Leo hasn't written since the reminder was set (a nudge that
     # is moot once he's replied, e.g. a wake-up check).
     ("reminders", "only_if_silent", "INTEGER NOT NULL DEFAULT 0"),
+    # Who gets `prompt` when it fires: 'agent' = the brain, as an instruction;
+    # 'text' = Leo, word for word. The API only makes 'text' ones: an 'agent' one
+    # would let any API client instruct the brain, which can do more than it may.
+    ("reminders", "deliver", "TEXT NOT NULL DEFAULT 'agent'"),
 ]
 
 
@@ -182,14 +230,81 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def connect(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+class Connection(sqlite3.Connection):
+    """The functions below each commit. Between begin() and finish() those
+    commits do nothing, so several of them become one transaction."""
+
+    _held = False
+
+    def commit(self) -> None:
+        if not self._held:
+            super().commit()
+
+    def begin(self, change_id: str) -> None:
+        self.execute("BEGIN IMMEDIATE")
+        self._held = True
+        self.execute("UPDATE audit_ctx SET change_id = ?", (change_id,))
+
+    def finish(self, ok: bool) -> None:
+        self._held = False
+        if ok:
+            self.commit()
+        else:
+            self.rollback()
+
+
+def row_json(conn: sqlite3.Connection, table: str, prefix: str = "") -> str:
+    """The SQL expression for a whole row of `table` as JSON."""
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+    return "json_object(" + ", ".join(f"'{c}', {prefix}{c}" for c in cols) + ")"
+
+
+def _audit(conn: sqlite3.Connection, actor: str) -> None:
+    """Triggers that write change_log. TEMP, so they belong to this connection
+    and can read its actor; and a rollback to older code finds nothing new."""
+    conn.execute("CREATE TEMP TABLE audit_ctx (actor TEXT, change_id TEXT)")
+    conn.execute("INSERT INTO audit_ctx VALUES (?, NULL)", (actor,))
+    for t in AUDITED:
+        old, new = row_json(conn, t, "OLD."), row_json(conn, t, "NEW.")
+        for action, before, after, when in (
+            ("insert", "NULL", new, ""),
+            ("update", old, new, f"WHEN {old} IS NOT {new}"),
+            ("delete", old, "NULL", ""),
+        ):
+            rid = "OLD.id" if action == "delete" else "NEW.id"
+            conn.execute(
+                f"CREATE TEMP TRIGGER audit_{t}_{action} AFTER {action} ON main.{t} {when} BEGIN "
+                "INSERT INTO change_log (actor, change_id, tbl, row_id, action, before, after) "
+                f"SELECT actor, change_id, '{t}', {rid}, '{action}', {before}, {after} "
+                "FROM audit_ctx; END"
+            )
+    conn.commit()
+
+
+def open_db(path: Path | str, actor: str) -> Connection:
+    """A connection to a database that connect() has already prepared."""
+    conn = sqlite3.connect(path, timeout=10, factory=Connection, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA temp_store=MEMORY")
+    _audit(conn, actor)
+    return conn
+
+
+def connect(path: Path, actor: str = "assistant") -> Connection:
+    """Create or migrate the database, then open it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     _migrate(conn)
-    return conn
+    conn.close()
+    return open_db(path, actor)
+
+
+def prune(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM change_log WHERE ts <= datetime('now', '-365 days')")
+    conn.execute("DELETE FROM idempotency WHERE ts <= datetime('now', '-7 days')")
+    conn.commit()
 
 
 # --- meta (small key/value: e.g. the Claude session id to resume) -----------
@@ -377,11 +492,17 @@ def delete_memory(conn: sqlite3.Connection, mem_id: int) -> bool:
 
 
 def add_reminder(
-    conn: sqlite3.Connection, fire_at: str, prompt: str, chat_id: int, only_if_silent: bool = False
+    conn: sqlite3.Connection,
+    fire_at: str,
+    prompt: str,
+    chat_id: int,
+    only_if_silent: bool = False,
+    deliver: str = "agent",
 ) -> int:
     cur = conn.execute(
-        "INSERT INTO reminders (fire_at, prompt, chat_id, only_if_silent) VALUES (?, ?, ?, ?)",
-        (fire_at, prompt, chat_id, int(only_if_silent)),
+        "INSERT INTO reminders (fire_at, prompt, chat_id, only_if_silent, deliver) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (fire_at, prompt, chat_id, int(only_if_silent), deliver),
     )
     conn.commit()
     return cur.lastrowid
@@ -547,6 +668,17 @@ def save_exercise(conn: sqlite3.Connection, name: str, fields: dict) -> int:
         conn.execute(f"UPDATE exercises SET {assignments} WHERE id = ?", (*fields.values(), row["id"]))
         conn.commit()
     return row["id"]
+
+
+def update_exercise(conn: sqlite3.Connection, ex_id: int, fields: dict) -> bool:
+    """Change an exercise by id. Unlike save_exercise, None clears a field."""
+    fields = {k: v for k, v in fields.items() if k in _EXERCISE_FIELDS}
+    if not fields:
+        return False
+    assignments = ", ".join(f"{k} = ?" for k in fields)
+    cur = conn.execute(f"UPDATE exercises SET {assignments} WHERE id = ?", (*fields.values(), ex_id))
+    conn.commit()
+    return cur.rowcount > 0
 
 
 def list_exercises(conn: sqlite3.Connection, active_only: bool = False) -> list[sqlite3.Row]:

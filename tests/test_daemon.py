@@ -8,7 +8,14 @@ import pytest
 
 from assistant import __main__ as daemon
 from assistant import tools
-from assistant.db import add_sent_invite, connect, get_meta, set_meta
+from assistant.db import (
+    add_reminder,
+    add_sent_invite,
+    connect,
+    get_meta,
+    pending_reminders,
+    set_meta,
+)
 
 
 class FakeTG:
@@ -95,3 +102,28 @@ def test_cancel_one_occurrence_of_a_recurring_invite(tmp_path, monkeypatch):
     assert kw["recurrence_id"].isoformat() == "2026-11-25T08:00:00+01:00"
     listing = asyncio.run(tools.list_work_invites.handler({}))["content"][0]["text"]
     assert "Wed 25 Nov: cancelled" in listing
+
+
+def test_text_reminder_goes_to_leo_word_for_word_without_the_brain(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon, "reply", lambda *a: pytest.fail("no brain for text reminders"))
+    conn = connect(tmp_path / "t.db")
+    add_reminder(conn, dt.datetime.now(dt.UTC).isoformat(), "Take the bins out", 0, deliver="text")
+
+    class Down(FakeTG):
+        async def send_message(self, chat_id, text):
+            raise RuntimeError("down")
+
+    asyncio.run(daemon._fire_due_reminders(Down([]), conn, 1))
+    assert len(pending_reminders(conn)) == 1  # not lost: tried again next time
+    tg = FakeTG([])
+    asyncio.run(daemon._fire_due_reminders(tg, conn, 1))
+    asyncio.run(daemon._fire_due_reminders(tg, conn, 1))
+    assert tg.sent == [(1, "Reminder: Take the bins out")]
+
+
+def test_late_text_reminder_says_when_it_was_due(tmp_path):
+    conn = connect(tmp_path / "t.db")
+    add_reminder(conn, "2026-01-05T08:00:00+00:00", "x", 0, deliver="text")
+    tg = FakeTG([])
+    asyncio.run(daemon._fire_due_reminders(tg, conn, 1))
+    assert tg.sent == [(1, "Reminder (was due Mon 05 Jan 09:00): x")]

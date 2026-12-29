@@ -12,10 +12,13 @@ dependencies = [
     "claude-agent-sdk",
     "icalendar",
     "recurring-ical-events",
+    "fastapi",
+    "uvicorn",
 ]
 
 [project.scripts]
 assistant = "assistant.__main__:main"
+personal-api = "assistant.api.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["assistant"]

@@ -67,14 +67,36 @@ async def _save_upload(tg: Telegram, cfg: Config, file_id: str, name: str) -> st
     return str(files.save(cfg.files_dir, name, data).resolve())
 
 
-async def _fire_due_reminders(tg: Telegram, conn: sqlite3.Connection) -> None:
-    """Fire any reminder whose time has passed, through the brain. Marked done
-    before firing so a crash can't turn it into a resend loop."""
+async def _send_text_reminder(tg: Telegram, conn: sqlite3.Connection, r: sqlite3.Row,
+                              chat_id: int | None, due: dt.datetime, late: bool) -> None:
+    """A 'text' reminder: Leo gets it word for word, no brain involved. Marked
+    done after sending: if Telegram is down it stays due and is tried again."""
+    if chat_id is None:
+        return
+    when = f" (was due {due.astimezone(TZ):%a %d %b %H:%M})" if late else ""
+    text = f"Reminder{when}: {r['prompt']}"
+    try:
+        await tg.send_message(chat_id, text)
+    except (httpx.HTTPError, RuntimeError):
+        return
+    mark_reminder_done(conn, r["id"])
+    log_message(conn, chat_id, "assistant", text)
+
+
+async def _fire_due_reminders(
+    tg: Telegram, conn: sqlite3.Connection, chat_id: int | None = None
+) -> None:
+    """Fire any reminder whose time has passed: 'text' ones straight to Leo in
+    chat_id, 'agent' ones through the brain. Those are marked done before firing
+    so a crash can't turn one into a resend loop."""
     now = dt.datetime.now(dt.UTC)
     for r in pending_reminders(conn):
         due = dt.datetime.fromisoformat(r["fire_at"])
         if due > now:
             break  # ordered by fire_at: the first future one ends the scan
+        if r["deliver"] == "text":
+            await _send_text_reminder(tg, conn, r, chat_id, due, now - due > _STALE)
+            continue
         mark_reminder_done(conn, r["id"])
         if r["only_if_silent"] and leo_wrote_since(conn, r["created"]):
             continue  # he has written since: the nudge is moot
@@ -209,7 +231,7 @@ async def run() -> None:
             except (httpx.HTTPError, RuntimeError):
                 await asyncio.sleep(5)
                 continue
-            await _fire_due_reminders(tg, conn)  # due within ~1 poll (≤60s)
+            await _fire_due_reminders(tg, conn, cfg.allowed_chat_id)  # due within ~1 poll (≤60s)
             await _prepare_gym(tg, conn, cfg)
             mine = [
                 u["message"]

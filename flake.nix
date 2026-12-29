@@ -31,6 +31,8 @@
           claude-agent-sdk
           icalendar
           recurring-ical-events
+          fastapi
+          uvicorn
         ];
         # Tests are stdlib-only (sqlite, env); the brain's `claude` CLI is not
         # needed to build or to run these.
@@ -49,6 +51,8 @@
               claude-agent-sdk
               icalendar
               recurring-ical-events
+              fastapi
+              uvicorn
               pytest
             ]))
           pkgs.ruff

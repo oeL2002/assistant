@@ -11,8 +11,11 @@ from __future__ import annotations
 import datetime as dt
 import re
 import sqlite3
+import uuid
+from typing import Any
 
 from . import db
+from .errors import Conflict, Invalid, NotFound
 
 # A plan block counts as a gym session if its summary says so.
 _GYM = re.compile(r"\b(gym|workout|training)\b", re.IGNORECASE)
@@ -20,6 +23,107 @@ _GYM = re.compile(r"\b(gym|workout|training)\b", re.IGNORECASE)
 
 def is_gym(summary: str) -> bool:
     return bool(_GYM.search(summary))
+
+
+def parse_day(s: str) -> str:
+    try:
+        return dt.date.fromisoformat(s).isoformat()
+    except ValueError as exc:
+        raise Invalid("Date must be YYYY-MM-DD.") from exc
+
+
+def _check_set(weight: float | None, reps: int | None, label: str = "") -> None:
+    """Same bounds the gym page enforces (publish._add_set)."""
+    if (weight is not None and not -500 <= weight <= 1000) or (
+        reps is not None and not 1 <= reps <= 1000
+    ):
+        raise Invalid(f"Out of range: {label}weight -500 to 1000 kg, reps 1 to 1000.")
+
+
+def _check_range(low: int | None, high: int | None) -> None:
+    if low is not None and high is not None and low > high:
+        raise Invalid("rep_low must not be above rep_high.")
+
+
+def _with_ids(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
+    """items with exercise_id added from their `exercise` name; all or nothing."""
+    found = [(it, db.get_exercise(conn, it["exercise"])) for it in items]
+    unknown = [it["exercise"] for it, ex in found if ex is None]
+    if unknown:
+        raise Invalid(f"Unknown exercises: {', '.join(unknown)}. Add them first. Nothing saved.")
+    return [{**it, "exercise_id": ex["id"]} for it, ex in found]
+
+
+def save_exercise(conn: sqlite3.Connection, name: str, fields: dict[str, Any]) -> int:
+    """Add an exercise or change the one with this name; None leaves a field alone."""
+    row = db.get_exercise(conn, name)
+    given = {k: v for k, v in fields.items() if v is not None}
+    now = {**(dict(row) if row else {}), **given}
+    _check_range(now.get("rep_low"), now.get("rep_high"))
+    try:
+        return db.save_exercise(conn, name, fields)
+    except sqlite3.IntegrityError as exc:
+        raise Conflict(f"There is already an exercise called {fields.get('name')}.") from exc
+
+
+def update_exercise(conn: sqlite3.Connection, ex_id: int, fields: dict[str, Any]) -> None:
+    """Change an exercise by id; None clears a field."""
+    row = conn.execute("SELECT * FROM exercises WHERE id = ?", (ex_id,)).fetchone()
+    if row is None:
+        raise NotFound(f"No exercise #{ex_id}.")
+    now = {**dict(row), **fields}
+    _check_range(now["rep_low"], now["rep_high"])
+    try:
+        db.update_exercise(conn, ex_id, fields)
+    except sqlite3.IntegrityError as exc:
+        raise Conflict(f"There is already an exercise called {fields.get('name')}.") from exc
+
+
+def plan_workout(conn: sqlite3.Connection, date: str, items: list[dict]) -> None:
+    """Replace the plan for a day. items: exercise, sets, reps, weight_kg, note."""
+    db.set_plan(conn, parse_day(date), _with_ids(conn, items))
+
+
+def sets_on(conn: sqlite3.Connection, day: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT s.id, s.date, s.exercise_id, s.weight_kg, s.reps, e.name FROM workout_sets s "
+        "JOIN exercises e ON e.id = s.exercise_id WHERE s.date = ? ORDER BY s.id",
+        (day,),
+    ).fetchall()
+
+
+def log_sets(conn: sqlite3.Connection, date: str, sets: list[dict], source: str) -> list[int]:
+    """Store sets in the order done, all or none. sets: exercise, weight_kg, reps."""
+    day = parse_day(date)
+    rows = _with_ids(conn, sets)
+    for s in rows:
+        _check_set(float(s["weight_kg"]), int(s["reps"]), f"{s['exercise']}: ")
+    return [
+        db.add_set(
+            conn, f"{source}-{uuid.uuid4()}", day, s["exercise_id"], float(s["weight_kg"]), int(s["reps"])
+        )["id"]
+        for s in rows
+    ]
+
+
+def update_set(conn: sqlite3.Connection, set_id: int, args: dict[str, Any]) -> str:
+    """Correct one set (weight_kg, reps, exercise, date); returns its day."""
+    fields: dict[str, Any] = {}
+    if args.get("weight_kg") is not None:
+        fields["weight_kg"] = float(args["weight_kg"])
+    if args.get("reps") is not None:
+        fields["reps"] = int(args["reps"])
+    _check_set(fields.get("weight_kg"), fields.get("reps"))
+    if args.get("exercise"):
+        ex = db.get_exercise(conn, args["exercise"])
+        if ex is None:
+            raise Invalid(f"Unknown exercise: {args['exercise']}. Nothing changed.")
+        fields["exercise_id"] = ex["id"]
+    if args.get("date"):
+        fields["date"] = parse_day(args["date"])
+    if not db.update_set(conn, set_id, fields):
+        raise NotFound(f"No set #{set_id}.")
+    return conn.execute("SELECT date FROM workout_sets WHERE id = ?", (set_id,)).fetchone()["date"]
 
 
 def _fmt(w: float) -> str:

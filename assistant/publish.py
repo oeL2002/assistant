@@ -98,9 +98,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     db_path = ""  # set on the subclass in serve()
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return db.open_db(self.db_path, "gym-page")
 
     def _send(self, code: int, body: bytes, ctype: str) -> None:
         self.send_response(code)

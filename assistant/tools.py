@@ -1,6 +1,6 @@
-"""The agent's tools: a read-only calendar view and task CRUD, exposed as an
-in-process MCP server. The agent does the coaching; these just give it the
-calendar and the to-do list to reason over.
+"""The Claude adapter: the domain functions as an in-process MCP server. What a
+tool does lives in plan, gym, activity, db, ...; here are only its description
+for the agent and its answer as text. The HTTP API is the other adapter (api/).
 
 Module-level state (the db connection + Calendar) is wired once at startup via
 init(); this is a single-user, single-process daemon, so globals are fine.
@@ -12,7 +12,6 @@ import asyncio
 import datetime as dt
 import imaplib
 import sqlite3
-import uuid
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -23,9 +22,11 @@ from . import db as _db
 from . import files as _files
 from . import gym as _gym
 from . import mail as _mail
+from . import plan as _plan
 from . import publish as _publish
 from .calendar import TZ, Calendar, expand, parse_local
 from .config import Config
+from .errors import DomainError
 
 _conn: sqlite3.Connection | None = None
 _calendar: Calendar | None = None
@@ -240,35 +241,6 @@ _OCC_DESC = (
 )
 
 
-def _parse(s: str, tz: str | None = None) -> dt.datetime:
-    """parse_local, but a naive time can be read in another zone (travel)."""
-    if tz:
-        parsed = dt.datetime.fromisoformat(s.strip())
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=ZoneInfo(tz)).astimezone(TZ)
-    return parse_local(s)
-
-
-def _plan_between(start: dt.datetime, end: dt.datetime) -> list:
-    """Plan blocks in a window with recurring series expanded and overrides applied."""
-    return expand(_publish.plan_ics(_conn), start, end)
-
-
-def _find_occurrence(event_id: int, day: str):
-    """The expanded occurrence of series `event_id` on `day` (YYYY-MM-DD), matched
-    by its original date first and its current date second. None if there's none."""
-    d = dt.date.fromisoformat(day.strip()[:10])
-    lo = dt.datetime(d.year, d.month, d.day, tzinfo=TZ) - dt.timedelta(days=7)
-    own = [e for e in _plan_between(lo, lo + dt.timedelta(days=15)) if _publish.plan_id(e.uid) == event_id]
-    for e in own:
-        if e.occurrence is not None and e.occurrence.date() == d:
-            return e
-    for e in own:
-        if e.start.date() == d:
-            return e
-    return None
-
-
 @tool(
     "schedule_block",
     "Put a time block on Leo's plan calendar (the one the assistant publishes). "
@@ -289,22 +261,12 @@ def _find_occurrence(event_id: int, day: str):
     },
 )
 async def schedule_block(args: dict[str, Any]) -> dict:
-    try:
-        start = _parse(args["start"], args.get("tz"))
-        end = _parse(args["end"], args.get("tz"))
-    except (ValueError, KeyError):
-        return _text("Couldn't read those times — use ISO like 2026-11-03T09:00 and a valid tz.")
-    if end <= start:
-        return _text("End must be after start.")
     rrule = args.get("recurrence")
-    if rrule:
-        try:
-            _mail.normalize_rrule(rrule)
-        except ValueError:
-            return _text("Couldn't read that recurrence — use an RRULE like FREQ=WEEKLY;BYDAY=TU.")
-    eid = _db.add_event(
-        _conn, args["summary"], start.isoformat(), end.isoformat(), args.get("notes"), rrule
-    )
+    try:
+        start, end = _plan.span(args["start"], args["end"], args.get("tz"))
+        eid = _plan.schedule(_conn, args["summary"], start, end, args.get("notes"), rrule)
+    except DomainError as exc:
+        return _text(str(exc))
     rep = f" (repeats {rrule})" if rrule else ""
     return _text(f"Scheduled #{eid}: {args['summary']} {start:%a %d %b %H:%M}–{end:%H:%M}{rep}")
 
@@ -334,56 +296,26 @@ async def schedule_block(args: dict[str, Any]) -> dict:
     },
 )
 async def update_block(args: dict[str, Any]) -> dict:
-    eid = int(args["id"])
-    row = _db.get_event(_conn, eid)
-    if row is None:
-        return _text(f"No block #{eid}.")
+    eid, tz = int(args["id"]), args.get("tz")
     try:
-        new_start = _parse(args["start"], args.get("tz")) if args.get("start") else None
-        new_end = _parse(args["end"], args.get("tz")) if args.get("end") else None
-    except (ValueError, KeyError):
-        return _text("Couldn't read those times — use ISO like 2026-11-03T09:00 and a valid tz.")
-
-    if args.get("occurrence"):
-        if not row["rrule"]:
-            return _text(f"#{eid} isn't recurring; drop `occurrence` to change it.")
-        occ = _find_occurrence(eid, args["occurrence"])
-        if occ is None:
-            return _text(f"#{eid} has no occurrence on {args['occurrence']}.")
-        length = occ.end - occ.start
-        start = new_start or occ.start
-        end = new_end or (start + length)
-        if end <= start:
-            return _text("End must be after start.")
-        _db.set_override(
-            _conn, "plan", eid, occ.occurrence.isoformat(), start.isoformat(), end.isoformat(),
-            args.get("summary"),
-        )
-        return _text(
-            f"Moved #{eid} on {occ.occurrence:%a %d %b} to {start:%a %d %b %H:%M}–{end:%H:%M}"
-            " (this occurrence only)."
-        )
-
-    fields: dict[str, Any] = {}
-    old_start, old_end = parse_local(row["start_at"]), parse_local(row["end_at"])
-    start = new_start or old_start
-    end = new_end or (start + (old_end - old_start) if new_start else old_end)
-    if end <= start:
-        return _text("End must be after start.")
-    fields["start_at"], fields["end_at"] = start.isoformat(), end.isoformat()
-    for k in ("summary", "notes"):
-        if k in args:
-            fields[k] = args[k]
-    if "recurrence" in args:
-        rrule = args["recurrence"] or None
-        if rrule:
-            try:
-                _mail.normalize_rrule(rrule)
-            except ValueError:
-                return _text("Couldn't read that recurrence — use an RRULE like FREQ=WEEKLY;BYDAY=TU.")
-        fields["rrule"] = rrule
-    _db.update_event(_conn, eid, fields)
-    return _text(f"Updated #{eid}: {fields.get('summary', row['summary'])} {start:%a %d %b %H:%M}–{end:%H:%M}.")
+        start = _plan.parse_time(args["start"], tz) if args.get("start") else None
+        end = _plan.parse_time(args["end"], tz) if args.get("end") else None
+        if args.get("occurrence"):
+            occ = _plan.update_occurrence(
+                _conn, eid, args["occurrence"], start, end, args.get("summary")
+            )
+            return _text(
+                f"Moved #{eid} on {occ.occurrence:%a %d %b} to {occ.start:%a %d %b %H:%M}–"
+                f"{occ.end:%H:%M} (this occurrence only)."
+            )
+        changes = {k: args[k] for k in ("summary", "notes") if k in args}
+        if "recurrence" in args:
+            changes["rrule"] = args["recurrence"]
+        start, end = _plan.update(_conn, eid, start, end, **changes)
+        summary = _plan.get(_conn, eid)["summary"]
+    except DomainError as exc:
+        return _text(str(exc))
+    return _text(f"Updated #{eid}: {summary} {start:%a %d %b %H:%M}–{end:%H:%M}.")
 
 
 @tool(
@@ -410,7 +342,7 @@ async def list_plan(args: dict[str, Any]) -> dict:
         show = ZoneInfo(args["tz"]) if args.get("tz") else TZ
     except (ValueError, KeyError):
         return _text("Couldn't read that start date or tz — use ISO like 2027-02-01.")
-    events = _plan_between(start, start + dt.timedelta(days=int(args.get("days", 7))))
+    events = _plan.between(_conn, start, start + dt.timedelta(days=int(args.get("days", 7))))
     if not events:
         return _text("No planned blocks in that window.")
     lines = []
@@ -443,10 +375,10 @@ async def unschedule(args: dict[str, Any]) -> dict:
         if "id" not in args:
             return _text("Give the `id` of the recurring block too.")
         eid = int(args["id"])
-        occ = _find_occurrence(eid, args["occurrence"])
-        if occ is None or occ.occurrence is None:
-            return _text(f"#{eid} has no recurring occurrence on {args['occurrence']}.")
-        _db.set_override(_conn, "plan", eid, occ.occurrence.isoformat(), cancelled=True)
+        try:
+            occ = _plan.cancel_occurrence(_conn, eid, args["occurrence"])
+        except DomainError as exc:
+            return _text(str(exc))
         return _text(f"Cancelled #{eid} on {occ.occurrence:%a %d %b} only; the series continues.")
     ids = [int(i) for i in args.get("ids", [])] + ([int(args["id"])] if "id" in args else [])
     if not ids:
@@ -918,11 +850,9 @@ _WINDOW_PROPS = {
 )
 async def log_activity(args: dict[str, Any]) -> dict:
     try:
-        start, end = parse_local(args["start"]), parse_local(args["end"])
-    except ValueError:
-        return _text("Couldn't read those times — use ISO like 2026-11-03T09:00.")
-    if end <= start:
-        return _text("End must be after start.")
+        start, end = _plan.span(args["start"], args["end"])
+    except DomainError as exc:
+        return _text(str(exc))
     aid = _db.add_activity(_conn, args["kind"], start.isoformat(), end.isoformat(), args.get("note"))
     return _text(f"Logged #{aid}: {args['kind']} {start:%a %d %b %H:%M}–{end:%a %H:%M}")
 
@@ -937,10 +867,7 @@ async def list_activity(args: dict[str, Any]) -> dict:
         start, end = _window(args, 7)
     except ValueError:
         return _text("Couldn't read that start date — use ISO like 2026-11-01.")
-    rows = [
-        r for r in _db.list_activity(_conn)
-        if parse_local(r["end_at"]) >= start and parse_local(r["start_at"]) <= end
-    ]
+    rows = _activity.between(_conn, start, end)
     if not rows:
         return _text("Nothing logged in that window.")
     return _text("\n".join(
@@ -1022,14 +949,10 @@ async def save_exercise(args: dict[str, Any]) -> dict:
         fields["active"] = int(bool(args["active"]))
     if args.get("new_name"):
         fields["name"] = args["new_name"].strip()
-    lo = fields.get("rep_low")
-    hi = fields.get("rep_high")
-    if lo is not None and hi is not None and lo > hi:
-        return _text("rep_low must not be above rep_high.")
     try:
-        _db.save_exercise(_conn, args["name"], fields)
-    except sqlite3.IntegrityError:
-        return _text(f"There is already an exercise called {args['new_name']}.")
+        _gym.save_exercise(_conn, args["name"], fields)
+    except DomainError as exc:
+        return _text(str(exc))
     return _text(f"Saved exercise: {fields.get('name', args['name'])}.")
 
 
@@ -1078,47 +1001,23 @@ async def gym_history(args: dict[str, Any]) -> dict:
     },
 )
 async def plan_workout(args: dict[str, Any]) -> dict:
+    items = args["items"]
     try:
-        day = dt.date.fromisoformat(args["date"])
-    except ValueError:
-        return _text("Date must be YYYY-MM-DD.")
-    items, unknown = [], []
-    for it in args["items"]:
-        ex = _db.get_exercise(_conn, it["exercise"])
-        if ex is None:
-            unknown.append(it["exercise"])
-            continue
-        items.append({**it, "exercise_id": ex["id"]})
-    if unknown:
-        return _text(f"Unknown exercises: {', '.join(unknown)}. Add them with save_exercise first.")
-    _db.set_plan(_conn, day.isoformat(), items)
+        day = dt.date.fromisoformat(_gym.parse_day(args["date"]))
+        _gym.plan_workout(_conn, args["date"], items)
+    except DomainError as exc:
+        return _text(str(exc))
     lines = [f"{it['exercise']}: {it['sets']}×{it['reps']} @ {it['weight_kg']:g} kg" for it in items]
     return _text(f"Workout for {day:%a %d %b} is on the gym page:\n" + "\n".join(lines))
 
 
-# Same bounds the gym page enforces (publish._add_set).
 _WEIGHT = {"type": "number", "minimum": -500, "maximum": 1000,
            "description": "Added weight in kg; 0 = bodyweight, negative = assisted."}
 _REPS = {"type": "integer", "minimum": 1, "maximum": 1000}
 
 
-def _ok_set(weight: float | None, reps: int | None) -> bool:
-    return (weight is None or -500 <= weight <= 1000) and (reps is None or 1 <= reps <= 1000)
-
-
-def _day(s: str) -> str | None:
-    try:
-        return dt.date.fromisoformat(s).isoformat()
-    except ValueError:
-        return None
-
-
 def _sets_text(day: str) -> str:
-    rows = _conn.execute(
-        "SELECT s.id, s.weight_kg, s.reps, e.name FROM workout_sets s "
-        "JOIN exercises e ON e.id = s.exercise_id WHERE s.date = ? ORDER BY s.id",
-        (day,),
-    ).fetchall()
+    rows = _gym.sets_on(_conn, day)
     head = f"{dt.date.fromisoformat(day):%a %d %b}"
     if not rows:
         return f"{head}: no sets logged."
@@ -1151,24 +1050,11 @@ def _sets_text(day: str) -> str:
     },
 )
 async def log_sets(args: dict[str, Any]) -> dict:
-    day = _day(args["date"])
-    if day is None:
-        return _text("Date must be YYYY-MM-DD.")
-    rows, unknown = [], []
-    for s in args["sets"]:
-        ex = _db.get_exercise(_conn, s["exercise"])
-        if ex is None:
-            unknown.append(s["exercise"])
-            continue
-        weight, reps = float(s["weight_kg"]), int(s["reps"])
-        if not _ok_set(weight, reps):
-            return _text(f"Out of range: {s['exercise']} {weight:g} kg × {reps}. Nothing logged.")
-        rows.append((ex["id"], weight, reps))
-    if unknown:
-        return _text(f"Unknown exercises: {', '.join(unknown)}. Add them with save_exercise first. Nothing logged.")
-    for ex_id, weight, reps in rows:
-        _db.add_set(_conn, f"agent-{uuid.uuid4()}", day, ex_id, weight, reps)
-    return _text(f"Logged {len(rows)} set(s).\n" + _sets_text(day))
+    try:
+        ids = _gym.log_sets(_conn, args["date"], args["sets"], "agent")
+    except DomainError as exc:
+        return _text(str(exc))
+    return _text(f"Logged {len(ids)} set(s).\n" + _sets_text(args["date"]))
 
 
 @tool(
@@ -1178,8 +1064,10 @@ async def log_sets(args: dict[str, Any]) -> dict:
      "required": ["date"]},
 )
 async def list_sets(args: dict[str, Any]) -> dict:
-    day = _day(args["date"])
-    return _text("Date must be YYYY-MM-DD.") if day is None else _text(_sets_text(day))
+    try:
+        return _text(_sets_text(_gym.parse_day(args["date"])))
+    except DomainError as exc:
+        return _text(str(exc))
 
 
 @tool(
@@ -1199,27 +1087,11 @@ async def list_sets(args: dict[str, Any]) -> dict:
     },
 )
 async def update_set(args: dict[str, Any]) -> dict:
-    fields: dict[str, Any] = {}
-    if "weight_kg" in args:
-        fields["weight_kg"] = float(args["weight_kg"])
-    if "reps" in args:
-        fields["reps"] = int(args["reps"])
-    if not _ok_set(fields.get("weight_kg"), fields.get("reps")):
-        return _text("Weight or reps out of range. Nothing changed.")
-    if args.get("exercise"):
-        ex = _db.get_exercise(_conn, args["exercise"])
-        if ex is None:
-            return _text(f"Unknown exercise: {args['exercise']}. Nothing changed.")
-        fields["exercise_id"] = ex["id"]
-    if args.get("date"):
-        if (day := _day(args["date"])) is None:
-            return _text("Date must be YYYY-MM-DD.")
-        fields["date"] = day
-    sid = int(args["id"])
-    if not _db.update_set(_conn, sid, fields):
-        return _text(f"No set #{sid}.")
-    day = _conn.execute("SELECT date FROM workout_sets WHERE id = ?", (sid,)).fetchone()["date"]
-    return _text(f"Updated set #{sid}.\n" + _sets_text(day))
+    try:
+        day = _gym.update_set(_conn, int(args["id"]), args)
+    except DomainError as exc:
+        return _text(str(exc))
+    return _text(f"Updated set #{args['id']}.\n" + _sets_text(day))
 
 
 @tool(
