@@ -6,6 +6,9 @@ which consumes this flake as an input.
 
 Design and rationale live in `~/reports/assistant-scope.md`.
 
+See [ROADMAP.md](ROADMAP.md) for the planned evolution toward an
+agent-independent personal services and intelligence platform.
+
 ## Phase 0 (this scaffold)
 
 Boots, answers a Telegram message via the Agent SDK, logs the exchange to SQLite.
