@@ -13,6 +13,9 @@ Domain functions live in `plan.py`, `gym.py`, `activity.py`, `files.py`, `db.py`
 A rule belongs there, never in a door. `api/` must not import anything from an AI
 provider; a test checks that.
 
+See [ROADMAP.md](ROADMAP.md) for the planned evolution toward an
+agent-independent personal services and intelligence platform.
+
 After changing the API: `python -m assistant.api openapi > docs/openapi.json`.
 
 Deployed to EliteDesk1 by the `Nixconfig` repo, which consumes this flake as an
