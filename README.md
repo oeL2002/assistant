@@ -1,21 +1,29 @@
 # assistant
 
-Leo's personal assistant. Telegram front end over the Claude Agent SDK, with
-SQLite state. Deployed to EliteDesk1 by the NixOS module in the `Nixconfig` repo,
-which consumes this flake as an input.
+Leo's personal services: calendar, tasks, memories, activity log, reminders, gym
+log. One SQLite file, one set of domain functions, several doors:
 
-Design and rationale live in `~/reports/assistant-scope.md`.
+| Door | Module |
+|---|---|
+| Claude over Telegram | `brain.py`, `tools.py`, `__main__.py` (`assistant`) |
+| HTTP API for any agent | `api/` (`personal-api`); contract in `docs/openapi.json` |
+| Gym page and `plan.ics` | `publish.py` |
 
-## Phase 0 (this scaffold)
+Domain functions live in `plan.py`, `gym.py`, `activity.py`, `files.py`, `db.py`.
+A rule belongs there, never in a door. `api/` must not import anything from an AI
+provider; a test checks that.
 
-Boots, answers a Telegram message via the Agent SDK, logs the exchange to SQLite.
-No tools, no calendar, no mail yet — that's phase 1.
+After changing the API: `python -m assistant.api openapi > docs/openapi.json`.
+
+Deployed to EliteDesk1 by the `Nixconfig` repo, which consumes this flake as an
+input. Operation, tokens, rollback: `docs/personal-api.md` there. The first design
+is in `~/reports/assistant-scope.md`.
 
 ## Develop
 
 ```sh
 nix develop            # python + httpx + claude-agent-sdk + pytest + ruff + claude CLI
-pytest                 # stdlib-only tests (db, config)
+python -m pytest
 ruff check .
 
 # run locally against a real bot:
